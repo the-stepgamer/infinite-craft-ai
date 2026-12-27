@@ -58,7 +58,7 @@ Now combine: "${a}/${b}"`;
     body: JSON.stringify({
       model: GROQ_MODEL,
       messages: [{ role: "user", content: prompt }],
-      temperature: 0.35,
+      temperature: 0.7,
       max_completion_tokens: 500,
       reasoning_effort: "low",
       include_reasoning: false,
