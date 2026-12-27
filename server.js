@@ -1,13 +1,15 @@
-// server.js — Fastify + Groq
+// server.js — Fastify + Cloudflare Workers AI
 require("dotenv").config();
 const fastify = require("fastify")({ logger: true, bodyLimit: 1024 });
 
-const GROQ_API_KEY = process.env.GROQ_API_KEY;
-if (!GROQ_API_KEY) throw new Error("GROQ_API_KEY is required");
+const ACCOUNT_ID = process.env.CLOUDFLARE_ACCOUNT_ID;
+const API_TOKEN = process.env.CLOUDFLARE_API_TOKEN;
+if (!ACCOUNT_ID || !API_TOKEN) throw new Error("CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN are required");
 
-const GROQ_MODEL = "openai/gpt-oss-20b";
+const AI_MODEL = process.env.CF_MODEL || "@cf/meta/llama-3.1-8b-instruct-fp8-fast";
+const AI_URL = `https://api.cloudflare.com/client/v4/accounts/${ACCOUNT_ID}/ai/v1/chat/completions`;
 const PLAYER_COOLDOWN_MS = 800;
-const GLOBAL_LIMIT_PER_MINUTE = 50; // protects your Groq quota
+const GLOBAL_LIMIT_PER_MINUTE = 30; // protects your daily AI quota
 
 const cache = new Map();
 const STARTERS = [
@@ -97,7 +99,7 @@ function extractResult(text) {
 
 const TEMPERATURE = 0.9; // lower = predictable, higher = more surprising
 
-async function callGroq(a, b) {
+async function callAI(a, b) {
   const prompt = `Crafting game like Little Alchemy 2. Combine two elements into ONE new element.
 
 Rules:
@@ -111,22 +113,19 @@ Examples: Water/Water → 🏞️ Lake, Rain/Earth → 🌱 Plant
 
 Now combine: "${a}/${b}"`;
 
-  const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+  const res = await fetch(AI_URL, {
     method: "POST",
     signal: AbortSignal.timeout(15000),
-    headers: { Authorization: `Bearer ${GROQ_API_KEY}`, "Content-Type": "application/json" },
+    headers: { Authorization: `Bearer ${API_TOKEN}`, "Content-Type": "application/json" },
     body: JSON.stringify({
-      model: GROQ_MODEL,
+      model: AI_MODEL,
       messages: [{ role: "user", content: prompt }],
       temperature: TEMPERATURE,
-      max_completion_tokens: 250,
-      reasoning_effort: "low",
-      include_reasoning: false,
+      max_tokens: 30,
     }),
   });
   if (!res.ok) {
-    console.log(res.status, await res.text());
-    const error = new Error(`Groq Error ${res.status}`);
+    const error = new Error(`Cloudflare Error ${res.status}: ${await res.text()}`);
     error.status = res.status;
     error.retryAfter = Number(res.headers.get("retry-after")) || 5;
     throw error;
@@ -139,7 +138,7 @@ Now combine: "${a}/${b}"`;
 async function combine(a, b) {
   const inputs = [a.toLowerCase(), b.toLowerCase()];
   for (let attempt = 0; attempt < 2; attempt++) {
-    const result = await callGroq(a, b);
+    const result = await callAI(a, b);
     const name = result?.replace(/^[^\p{L}]+/u, "").toLowerCase();
     if (name && name !== "unknown" && !inputs.includes(name)) return result;
   }
@@ -169,7 +168,7 @@ fastify.post("/merge", async (request, reply) => {
     if (error.status === 429) {
       return reply.code(429).send({ error: "AI is busy", retryAfterMs: error.retryAfter * 1000 });
     }
-    return reply.code(502).send({ error: "Groq API error" });
+    return reply.code(502).send({ error: "AI API error" });
   }
 });
 
