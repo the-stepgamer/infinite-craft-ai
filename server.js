@@ -1,159 +1,101 @@
-// server.js — Fastify + Groq ONLY
-
-const Fastify = require("fastify");
+// server.js — Fastify + Groq
 require("dotenv").config();
-
-const fastify = Fastify({ logger: true });
+const fastify = require("fastify")({ logger: true, bodyLimit: 1024 });
 
 const GROQ_API_KEY = process.env.GROQ_API_KEY;
-if (!GROQ_API_KEY) {
-  throw new Error("GROQ_API_KEY is required");
+if (!GROQ_API_KEY) throw new Error("GROQ_API_KEY is required");
+
+const GROQ_MODEL = "openai/gpt-oss-20b";
+const PLAYER_COOLDOWN_MS = 800;
+const GLOBAL_LIMIT_PER_MINUTE = 60; // protects your Groq quota
+
+const cache = new Map();
+const lastByPlayer = new Map();
+let recentCalls = [];
+
+// Returns how many ms to wait, or 0 if the call is allowed
+function rateLimit(userId) {
+  const now = Date.now();
+  const wait = (lastByPlayer.get(userId) || 0) + PLAYER_COOLDOWN_MS - now;
+  if (wait > 0) return wait;
+  recentCalls = recentCalls.filter((t) => now - t < 60000);
+  if (recentCalls.length >= GLOBAL_LIMIT_PER_MINUTE) return 60000 - (now - recentCalls[0]);
+  lastByPlayer.set(userId, now);
+  recentCalls.push(now);
+  return 0;
 }
 
-/* ------------------ Utils ------------------ */
+setInterval(() => {
+  const cutoff = Date.now() - PLAYER_COOLDOWN_MS;
+  for (const [id, time] of lastByPlayer) if (time < cutoff) lastByPlayer.delete(id);
+}, 60000).unref();
 
 function extractResult(text) {
   if (!text) return null;
-
-  // First line only
   let line = text.split("\n")[0].trim();
-
-  // Remove equation-style junk
   line = line.split(/=|→|:/).pop().trim();
-
-  // Keep emoji + words, drop leading garbage
-  line = line.replace(/^[^A-Za-z\u{1F300}-\u{1FAFF}]+/gu, "");
-
+  line = line.replace(/^[^\p{L}\p{Extended_Pictographic}]+/u, "");
   return line || null;
 }
 
-/* ------------------ Rate Limiting ------------------ */
+async function callGroq(a, b) {
+  const prompt = `You are an AI inspired by Little Alchemy 2.
+Combine the two nouns into ONE realistic noun.
+Output only: [one related emoji] [Result Name]
+Capitalize each word. No explanations or symbols.
+If the result could be sexual, explicit or inappropriate, reply exactly: Unknown
 
-const REQUEST_COOLDOWN_MS = 800;
-const lastRequestByIp = new Map();
+Examples:
+Water/Fire → 💨 Steam
+Earth/Water → 🧱 Mud
 
-function rateLimited(ip) {
-  const now = Date.now();
-  const last = lastRequestByIp.get(ip) || 0;
-  if (now - last < REQUEST_COOLDOWN_MS) return true;
-  lastRequestByIp.set(ip, now);
-  return false;
-}
+Now combine: "${a}/${b}"`;
 
-/* ------------------ Cache ------------------ */
-
-const mergeCache = {};
-
-/* ------------------ Groq Call ------------------ */
-
-const GROQ_MODEL = "llama-3.1-8b-instant";
-const TEMPERATURE = 0.35;
-const MAX_TOKENS = 50;
-
-async function callGroq(prompt) {
   const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
     method: "POST",
-    headers: {
-      "Authorization": `Bearer ${GROQ_API_KEY}`,
-      "Content-Type": "application/json"
-    },
+    signal: AbortSignal.timeout(15000),
+    headers: { Authorization: `Bearer ${GROQ_API_KEY}`, "Content-Type": "application/json" },
     body: JSON.stringify({
       model: GROQ_MODEL,
       messages: [{ role: "user", content: prompt }],
-      temperature: TEMPERATURE,
-      max_tokens: MAX_TOKENS
-    })
+      temperature: 0.35,
+      max_completion_tokens: 500,
+      reasoning_effort: "low",
+      include_reasoning: false,
+    }),
   });
-
-  if (!res.ok) {
-    throw new Error(`Groq Error ${res.status}`);
-  }
-
+  if (!res.ok) throw new Error(`Groq Error ${res.status}`);
   const data = await res.json();
   return extractResult(data.choices?.[0]?.message?.content?.trim());
 }
 
-/* ------------------ /merge Endpoint ------------------ */
+const validName = (s) => typeof s === "string" && /^[\p{L}\p{N} '-]{1,40}$/u.test(s);
 
 fastify.post("/merge", async (request, reply) => {
-  const { element1, element2 } = request.body || {};
-
-  if (!element1 || !element2) {
-    reply.code(400);
-    return { error: "element1 and element2 are required" };
+  const { element1, element2, userId } = request.body || {};
+  if (!validName(element1) || !validName(element2) || !Number.isSafeInteger(userId)) {
+    return reply.code(400).send({ error: "element1, element2 and userId are required" });
   }
 
-  if (rateLimited(request.ip)) {
-    reply.code(429);
-    return { error: "Too many requests" };
-  }
+  const key = [element1.toLowerCase(), element2.toLowerCase()].sort().join("+");
+  if (cache.has(key)) return { result: cache.get(key) }; // cache hits are free
 
-  const key = [element1, element2]
-    .sort()
-    .join("+")
-    .toLowerCase();
-
-  // Cache hit
-  if (mergeCache[key]) {
-    return { result: mergeCache[key] };
-  }
-
-  // 🔥 Small, strong prompt
-const prompt = `You are an AI inspired by Little Alchemy 2.
-
-When given two nouns in the format:
-"Element1/Element2"
-
-Reply with ONE realistic noun created by mixing them.
-
-Output format:
-[ONE emoji] [Result Name]
-
-Rules:
-- Output ONLY the result.
-- Exactly ONE emoji related to the result (required).
-- Result must be a real dictionary noun.
-- Capitalize the first letter of each word.
-- Use spaces between words (no CamelCase).
-- Multiple words are allowed.
-- No explanations, symbols, arrows, or equations.
-- If the result could be sexual, explicit, or inappropriate, reply exactly: Unknown
-
-Examples:
-Water/Fire → 💨 Steam  
-Earth/Water → 🧱 Mud  
-Letter/Alphabet → 🔤 Letters  
-
-Now combine:
-"${element1}/${element2}"`;
-
-
-
+  const wait = rateLimit(userId);
+  if (wait > 0) return reply.code(429).send({ error: "Too many requests", retryAfterMs: wait });
 
   try {
-    const text = await callGroq(prompt);
-    const result = text?.toLowerCase() === "none" ? null : text;
-
-    mergeCache[key] = result;
+    const result = await callGroq(element1, element2);
+    if (result) cache.set(key, result);
     return { result };
   } catch (error) {
     request.log.error(error);
-    reply.code(500);
-    return {
-      error: "Groq API error",
-      details: error.message
-    };
+    return reply.code(502).send({ error: "Groq API error" });
   }
 });
 
-/* ------------------ Server ------------------ */
-
-const PORT = process.env.PORT || 3000;
-
-fastify.listen({ port: PORT, host: "0.0.0.0" }, (err, address) => {
+fastify.listen({ port: Number(process.env.PORT) || 3000, host: "0.0.0.0" }, (err) => {
   if (err) {
     fastify.log.error(err);
     process.exit(1);
   }
-  fastify.log.info(`AI Merge API running on ${address}/merge`);
 });
