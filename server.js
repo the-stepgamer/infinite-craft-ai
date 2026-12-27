@@ -39,15 +39,30 @@ function extractResult(text) {
 }
 
 async function callGroq(a, b) {
-  const prompt = `You are an AI inspired by Little Alchemy 2.
-Combine the two nouns into ONE realistic noun.
+  const TEMPERATURE = 0.9; // lower = predictable, higher = more surprising
+
+async function callGroq(a, b) {
+  const prompt = `You are the crafting engine of a game like Little Alchemy 2.
+Combine two elements into ONE new element that helps the player progress.
+
+Rules:
+- The result must be different from both inputs.
+- Two identical elements make something bigger or more advanced.
+- Prefer simple, concrete nouns that can be combined further.
+- Move forward: nature, then life, then people, tools and inventions.
+- Avoid just joining the two input words.
+- Use 1 or 2 words.
+- If the result could be sexual, explicit or inappropriate, reply exactly: Unknown
+
 Output only: [one related emoji] [Result Name]
-Capitalize each word. No explanations or symbols.
-If the result could be sexual, explicit or inappropriate, reply exactly: Unknown
 
 Examples:
-Water/Fire → 💨 Steam
-Earth/Water → 🧱 Mud
+Water/Water → 🏞️ Lake
+Fire/Fire → ⚡ Energy
+Earth/Earth → ⛰️ Mountain
+Water/Earth → 🟤 Mud
+Rain/Earth → 🌱 Plant
+Tree/Tree → 🌲 Forest
 
 Now combine: "${a}/${b}"`;
 
@@ -58,7 +73,7 @@ Now combine: "${a}/${b}"`;
     body: JSON.stringify({
       model: GROQ_MODEL,
       messages: [{ role: "user", content: prompt }],
-      temperature: 0.7,
+      temperature: TEMPERATURE,
       max_completion_tokens: 500,
       reasoning_effort: "low",
       include_reasoning: false,
