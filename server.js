@@ -37,9 +37,7 @@ function extractResult(text) {
   line = line.replace(/^[^\p{L}\p{Extended_Pictographic}]+/u, "");
   return line || null;
 }
-
-async function callGroq(a, b) {
-  const TEMPERATURE = 0.9; // lower = predictable, higher = more surprising
+const TEMPERATURE = 0.9; // lower = predictable, higher = more surprising
 
 async function callGroq(a, b) {
   const prompt = `You are the crafting engine of a game like Little Alchemy 2.
