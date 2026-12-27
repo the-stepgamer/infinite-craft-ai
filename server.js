@@ -119,12 +119,13 @@ Now combine: "${a}/${b}"`;
       model: GROQ_MODEL,
       messages: [{ role: "user", content: prompt }],
       temperature: TEMPERATURE,
-      max_completion_tokens: 500,
+      max_completion_tokens: 250,
       reasoning_effort: "low",
       include_reasoning: false,
     }),
   });
   if (!res.ok) {
+    console.log(res.status, await res.text());
     const error = new Error(`Groq Error ${res.status}`);
     error.status = res.status;
     error.retryAfter = Number(res.headers.get("retry-after")) || 5;
