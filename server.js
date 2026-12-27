@@ -7,9 +7,66 @@ if (!GROQ_API_KEY) throw new Error("GROQ_API_KEY is required");
 
 const GROQ_MODEL = "openai/gpt-oss-20b";
 const PLAYER_COOLDOWN_MS = 800;
-const GLOBAL_LIMIT_PER_MINUTE = 60; // protects your Groq quota
+const GLOBAL_LIMIT_PER_MINUTE = 50; // protects your Groq quota
 
 const cache = new Map();
+const STARTERS = [
+  ["water", "water", "🏞️ Lake"],
+  ["fire", "fire", "⚡ Energy"],
+  ["earth", "earth", "⛰️ Mountain"],
+  ["air", "air", "🌬️ Wind"],
+  ["water", "fire", "♨️ Steam"],
+  ["water", "earth", "🟤 Mud"],
+  ["water", "air", "🌫️ Mist"],
+  ["fire", "earth", "🌋 Lava"],
+  ["fire", "air", "🌁 Smoke"],
+  ["earth", "air", "🏜️ Dust"],
+  ["lake", "lake", "🌊 Sea"],
+  ["sea", "sea", "🐋 Ocean"],
+  ["lava", "water", "🪨 Stone"],
+  ["lava", "air", "🪨 Stone"],
+  ["mist", "air", "☁️ Cloud"],
+  ["cloud", "water", "🌧️ Rain"],
+  ["cloud", "energy", "⛈️ Storm"],
+  ["storm", "energy", "🌩️ Lightning"],
+  ["cloud", "fire", "☀️ Sun"],
+  ["sun", "rain", "🌈 Rainbow"],
+  ["rain", "earth", "🌱 Plant"],
+  ["plant", "earth", "🌳 Tree"],
+  ["tree", "tree", "🌲 Forest"],
+  ["plant", "water", "🦠 Algae"],
+  ["ocean", "energy", "✨ Life"],
+  ["life", "earth", "🐾 Animal"],
+  ["life", "stone", "🥚 Egg"],
+  ["egg", "air", "🐦 Bird"],
+  ["egg", "water", "🐟 Fish"],
+  ["egg", "earth", "🦎 Lizard"],
+  ["lizard", "fire", "🐉 Dragon"],
+  ["animal", "earth", "🧑 Human"],
+  ["stone", "fire", "⛓️ Metal"],
+  ["stone", "air", "⏳ Sand"],
+  ["sand", "fire", "🪟 Glass"],
+  ["mud", "fire", "🧱 Brick"],
+  ["brick", "brick", "🏗️ Wall"],
+  ["wall", "wall", "🏠 House"],
+  ["house", "house", "🏘️ Village"],
+  ["village", "village", "🏙️ City"],
+  ["human", "metal", "🔨 Tool"],
+  ["tool", "tree", "🪵 Wood"],
+  ["wood", "water", "⛵ Boat"],
+  ["human", "plant", "🌾 Farmer"],
+  ["farmer", "plant", "🌾 Wheat"],
+  ["wheat", "stone", "🥣 Flour"],
+  ["flour", "fire", "🍞 Bread"],
+  ["metal", "energy", "🔌 Electricity"],
+  ["electricity", "glass", "💡 Lamp"],
+  ["electricity", "tool", "⚙️ Machine"],
+  ["machine", "air", "✈️ Airplane"],
+  ["machine", "earth", "🚗 Car"],
+  ["machine", "human", "🤖 Robot"],
+  ["airplane", "fire", "🚀 Rocket"],
+];
+for (const [a, b, result] of STARTERS) cache.set([a, b].sort().join("+"), result);
 const lastByPlayer = new Map();
 let recentCalls = [];
 
@@ -37,30 +94,20 @@ function extractResult(text) {
   line = line.replace(/^[^\p{L}\p{Extended_Pictographic}]+/u, "");
   return line || null;
 }
+
 const TEMPERATURE = 0.9; // lower = predictable, higher = more surprising
 
 async function callGroq(a, b) {
-  const prompt = `You are the crafting engine of a game like Little Alchemy 2.
-Combine two elements into ONE new element that helps the player progress.
+  const prompt = `Crafting game like Little Alchemy 2. Combine two elements into ONE new element.
 
 Rules:
-- The result must be different from both inputs.
-- Two identical elements make something bigger or more advanced.
-- Prefer simple, concrete nouns that can be combined further.
-- Move forward: nature, then life, then people, tools and inventions.
-- Avoid just joining the two input words.
-- Use 1 or 2 words.
-- If the result could be sexual, explicit or inappropriate, reply exactly: Unknown
+- Different from both inputs; don't just join their words.
+- Identical inputs make something bigger or more advanced.
+- A simple 1-2 word noun that can be combined further, progressing from nature to life, people and inventions.
+- If sexual, explicit or inappropriate, reply: Unknown
 
-Output only: [one related emoji] [Result Name]
-
-Examples:
-Water/Water → 🏞️ Lake
-Fire/Fire → ⚡ Energy
-Earth/Earth → ⛰️ Mountain
-Water/Earth → 🟤 Mud
-Rain/Earth → 🌱 Plant
-Tree/Tree → 🌲 Forest
+Output only: [emoji] [Name]
+Examples: Water/Water → 🏞️ Lake, Rain/Earth → 🌱 Plant
 
 Now combine: "${a}/${b}"`;
 
@@ -77,9 +124,25 @@ Now combine: "${a}/${b}"`;
       include_reasoning: false,
     }),
   });
-  if (!res.ok) throw new Error(`Groq Error ${res.status}`);
+  if (!res.ok) {
+    const error = new Error(`Groq Error ${res.status}`);
+    error.status = res.status;
+    error.retryAfter = Number(res.headers.get("retry-after")) || 5;
+    throw error;
+  }
   const data = await res.json();
   return extractResult(data.choices?.[0]?.message?.content?.trim());
+}
+
+// Retries once if the AI repeats an ingredient
+async function combine(a, b) {
+  const inputs = [a.toLowerCase(), b.toLowerCase()];
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const result = await callGroq(a, b);
+    const name = result?.replace(/^[^\p{L}]+/u, "").toLowerCase();
+    if (name && name !== "unknown" && !inputs.includes(name)) return result;
+  }
+  return null;
 }
 
 const validName = (s) => typeof s === "string" && /^[\p{L}\p{N} '-]{1,40}$/u.test(s);
@@ -97,11 +160,14 @@ fastify.post("/merge", async (request, reply) => {
   if (wait > 0) return reply.code(429).send({ error: "Too many requests", retryAfterMs: wait });
 
   try {
-    const result = await callGroq(element1, element2);
+    const result = await combine(element1, element2);
     if (result) cache.set(key, result);
     return { result };
   } catch (error) {
     request.log.error(error);
+    if (error.status === 429) {
+      return reply.code(429).send({ error: "AI is busy", retryAfterMs: error.retryAfter * 1000 });
+    }
     return reply.code(502).send({ error: "Groq API error" });
   }
 });
